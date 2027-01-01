@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -136,6 +138,7 @@ struct RowView {
     key: (u32, u32),
     name: String,
     path: String,
+    is_dir: bool,
     kind: HitKind,
     snippet: Option<String>,
 }
@@ -193,6 +196,7 @@ struct AnythingApp {
     scan_finished: Option<ContentStats>,
 
     meta_cache: HashMap<(u32, u32), (Option<u64>, Option<SystemTime>)>,
+    icons: icons::IconCache,
 
     search_dirty: bool,
     last_edit: Instant,
@@ -256,6 +260,7 @@ impl AnythingApp {
             scan_query: String::new(),
             scan_finished: None,
             meta_cache: HashMap::new(),
+            icons: icons::IconCache::new(),
             search_dirty: false,
             last_edit: Instant::now(),
             last_search: Instant::now(),
@@ -334,6 +339,18 @@ impl AnythingApp {
         } else {
             self.refresh_name_results(true);
         }
+    }
+
+    /// 追加一个路径过滤目录（大小写不敏感去重）；返回是否新增。
+    fn add_path_filter(&mut self, disp: &str) -> bool {
+        let Some(scope) = parse_scope(disp) else {
+            return false;
+        };
+        if self.path_filters.iter().any(|(d, _)| d.eq_ignore_ascii_case(disp)) {
+            return false;
+        }
+        self.path_filters.push((disp.to_string(), scope));
+        true
     }
 
     fn start_content_scan(&mut self) {
@@ -505,6 +522,7 @@ impl AnythingApp {
                     key,
                     name: vol.name(entry).to_string(),
                     path: vol.path_of(entry),
+                    is_dir: vol.is_dir(entry),
                     kind,
                     snippet: self.snippets.get(&key).cloned(),
                 })
@@ -515,6 +533,7 @@ impl AnythingApp {
                     key: (c.volume, c.entry),
                     name: c.name.clone(),
                     path: c.path.clone(),
+                    is_dir: false,
                     kind: c.kind,
                     snippet: Some(c.snippet.clone()),
                 })
@@ -775,7 +794,7 @@ fn cmp_name_ci(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl eframe::App for AnythingApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // 记住窗口大小（退出时写入配置）
         let sz = ctx.content_rect().size();
@@ -853,12 +872,8 @@ impl eframe::App for AnythingApp {
             for p in dropped {
                 if p.is_dir() {
                     let disp = p.to_string_lossy().to_string();
-                    if let Some(scope) = parse_scope(&disp) {
-                        if !self.path_filters.iter().any(|(d, _)| d.eq_ignore_ascii_case(&disp))
-                        {
-                            self.path_filters.push((disp, scope));
-                            changed = true;
-                        }
+                    if self.add_path_filter(&disp) {
+                        changed = true;
                     }
                 }
             }
@@ -929,6 +944,7 @@ impl eframe::App for AnythingApp {
 
         // ---- 顶部搜索区 ----
         let mut toggle_sort: Option<SortKey> = None;
+        let mut pick_dirs = false;
         egui::Panel::top("search_panel").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -962,20 +978,14 @@ impl eframe::App for AnythingApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                // 至少保持一个维度勾选
-                let name_enabled = self.cfg.check_content;
-                let content_enabled = self.cfg.check_name;
+                // 两个维度独立勾选，允许都不勾（此时不执行搜索并给出提示）
                 let mut changed = false;
-                ui.add_enabled_ui(name_enabled, |ui| {
-                    if ui.checkbox(&mut self.cfg.check_name, "文件名").changed() {
-                        changed = true;
-                    }
-                });
-                ui.add_enabled_ui(content_enabled, |ui| {
-                    if ui.checkbox(&mut self.cfg.check_content, "内容").changed() {
-                        changed = true;
-                    }
-                });
+                if ui.checkbox(&mut self.cfg.check_name, "文件名").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut self.cfg.check_content, "内容").changed() {
+                    changed = true;
+                }
                 if self.cfg.check_name && self.cfg.check_content {
                     ui.separator();
                     if ui
@@ -1028,12 +1038,37 @@ impl eframe::App for AnythingApp {
                     self.path_filters.remove(i);
                     self.on_query_or_options_changed(false);
                 }
+                if ui
+                    .small_button("📁 选择目录…")
+                    .on_hover_text("选择要限定搜索范围的文件夹（可多选）")
+                    .clicked()
+                {
+                    pick_dirs = true;
+                }
                 if self.path_filters.is_empty() {
-                    ui.weak("拖入文件夹可限定搜索范围");
+                    ui.weak("拖入文件夹或点击「选择目录…」可限定搜索范围");
                 }
             });
             ui.add_space(4.0);
         });
+
+        if pick_dirs {
+            let dlg = rfd::FileDialog::new()
+                .set_title("选择要限定搜索范围的目录")
+                .set_parent(frame);
+            if let Some(dirs) = dlg.pick_folders() {
+                let mut changed = false;
+                for p in dirs {
+                    let disp = p.to_string_lossy().to_string();
+                    if self.add_path_filter(&disp) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.on_query_or_options_changed(false);
+                }
+            }
+        }
 
         // ---- 底部状态栏 ----
         egui::Panel::bottom("status_bar").show(ui, |ui| {
@@ -1098,6 +1133,9 @@ impl eframe::App for AnythingApp {
                 match &sel_view {
                     Some(v) => {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let icon_key = icons::IconKey::for_entry(&v.name, v.is_dir);
+                            icons::draw(ui, &mut self.icons, &icon_key);
                             ui.label(kind_text(v.kind));
                             ui.add(egui::Label::new(egui::RichText::new(&v.path).weak()).truncate());
                         });
@@ -1136,7 +1174,9 @@ impl eframe::App for AnythingApp {
             }
             if self.order.is_empty() {
                 ui.centered_and_justified(|ui| {
-                    let hint = if self.query.trim().is_empty() {
+                    let hint = if !self.cfg.check_name && !self.cfg.check_content {
+                        "请至少勾选「文件名」或「内容」"
+                    } else if self.query.trim().is_empty() {
                         "输入关键词开始搜索"
                     } else if self.scan.is_some() {
                         "正在扫描文件内容……"
@@ -1185,6 +1225,7 @@ impl AnythingApp {
         let total = self.order.len();
         let order = std::mem::take(&mut self.order);
         let mut meta_cache = std::mem::take(&mut self.meta_cache);
+        let mut icons = std::mem::take(&mut self.icons);
         let index_arc = self.live.as_ref().map(|l| l.index_handle());
         let guard = index_arc
             .as_ref()
@@ -1227,6 +1268,7 @@ impl AnythingApp {
                         key,
                         name: vol.name(entry).to_string(),
                         path: vol.path_of(entry),
+                        is_dir: vol.is_dir(entry),
                         kind,
                         snippet: snippets.get(&key).cloned(),
                     })
@@ -1237,6 +1279,7 @@ impl AnythingApp {
                         key: (c.volume, c.entry),
                         name: c.name.clone(),
                         path: c.path.clone(),
+                        is_dir: false,
                         kind: c.kind,
                         snippet: Some(c.snippet.clone()),
                     })
@@ -1294,6 +1337,9 @@ impl AnythingApp {
                         return;
                     };
                     row.col(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let icon_key = icons::IconKey::for_entry(&view.name, view.is_dir);
+                        icons::draw(ui, &mut icons, &icon_key);
                         let job = highlight_job(
                             &view.name,
                             &hl_terms,
@@ -1301,27 +1347,30 @@ impl AnythingApp {
                             ui.style(),
                             ui.visuals(),
                         );
-                        ui.add(egui::Label::new(job).truncate());
+                        ui.add(egui::Label::new(job).truncate().selectable(false));
                     });
                     row.col(|ui| {
                         ui.add(
-                            egui::Label::new(egui::RichText::new(&view.path).weak()).truncate(),
+                            egui::Label::new(egui::RichText::new(&view.path).weak())
+                                .truncate()
+                                .selectable(false),
                         )
                         .on_hover_text(&view.path);
                     });
                     row.col(|ui| {
                         let (size, _) = ensure_meta(&mut meta_cache, &view.key, &view.path);
-                        ui.label(size.map(fmt_bytes).unwrap_or_else(|| "-".to_string()));
+                        let text = size.map(fmt_bytes).unwrap_or_else(|| "-".to_string());
+                        ui.add(egui::Label::new(text).selectable(false));
                     });
                     row.col(|ui| {
                         let (_, modified) = ensure_meta(&mut meta_cache, &view.key, &view.path);
-                        ui.label(fmt_time(modified));
+                        ui.add(egui::Label::new(fmt_time(modified)).selectable(false));
                     });
                     row.col(|ui| {
-                        ui.label(kind_text(view.kind));
+                        ui.add(egui::Label::new(kind_text(view.kind)).selectable(false));
                     });
                     let resp = row.response();
-                    if resp.clicked() {
+                    if resp.clicked() || resp.secondary_clicked() {
                         clicked = Some(i);
                     }
                     if resp.double_clicked() {
@@ -1346,6 +1395,7 @@ impl AnythingApp {
 
         self.order = order;
         self.meta_cache = meta_cache;
+        self.icons = icons;
 
         if let Some(i) = clicked {
             self.selected = Some(i);
@@ -1638,3 +1688,4 @@ mod tests {
         assert_eq!(cmp_name_ci("年度", "报告"), std::cmp::Ordering::Less);
     }
 }
+
