@@ -4,6 +4,7 @@
 //! `FSCTL_ENUM_USN_DATA`（每条记录一个名字）。
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -99,6 +100,7 @@ impl Builder {
 }
 
 /// 单个卷的文件名索引（结构体数组拆分存储以节省内存）。
+#[derive(Clone)]
 pub struct VolumeIndex {
     pub drive: char,
     pub frns: Vec<u64>,
@@ -391,9 +393,9 @@ impl VolumeIndex {
     }
 }
 
-/// 多卷索引。
+/// 多卷索引。卷以 `Arc` 共享：内容扫描持有卷快照，USN 重扫替换 `Arc` 不影响进行中的扫描。
 pub struct Index {
-    pub volumes: Vec<VolumeIndex>,
+    pub volumes: Vec<Arc<VolumeIndex>>,
     pub elapsed: Duration,
     pub errors: Vec<MftError>,
 }
@@ -411,7 +413,7 @@ impl Index {
         let mut errors = Vec::new();
         for r in results {
             match r {
-                Ok(v) => volumes.push(v),
+                Ok(v) => volumes.push(Arc::new(v)),
                 Err(e) => errors.push(e),
             }
         }
@@ -442,9 +444,9 @@ impl Index {
     /// 用新的卷索引替换同盘符的旧索引；不存在则追加。
     pub fn replace_volume(&mut self, vol: VolumeIndex) {
         if let Some(pos) = self.volume_pos(vol.drive) {
-            self.volumes[pos] = vol;
+            self.volumes[pos] = Arc::new(vol);
         } else {
-            self.volumes.push(vol);
+            self.volumes.push(Arc::new(vol));
         }
     }
 

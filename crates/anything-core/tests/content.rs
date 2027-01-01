@@ -73,21 +73,12 @@ fn run_scan(
     opts: ContentOptions,
 ) -> (Vec<(String, String)>, anything_core::content::ContentStats) {
     let candidates = collect_scope_candidates(index, scope);
-    let scan = start_content_scan(Arc::clone(index), query, candidates, opts);
+    let scan = start_content_scan(index.volumes.clone(), query, candidates, opts);
     let mut hits: Vec<(String, String)> = Vec::new();
     let stats;
     loop {
         match scan.rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(ContentEvent::Hit(ContentHit {
-                volume,
-                entry,
-                snippet,
-            })) => {
-                let path = index.path(volume as usize, entry as usize);
-                let name = std::path::Path::new(&path)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
+            Ok(ContentEvent::Hit(ContentHit { name, snippet, .. })) => {
                 hits.push((name, snippet));
             }
             Ok(ContentEvent::Done(s)) => {

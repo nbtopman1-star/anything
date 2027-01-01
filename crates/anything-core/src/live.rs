@@ -127,7 +127,7 @@ impl LiveIndex {
                     match read_changes(drive, j.id, j.next_usn) {
                         Ok((new_next, changes)) => {
                             apply_changes(
-                                vol,
+                                Arc::make_mut(vol),
                                 drive,
                                 &changes,
                                 &mut st.pending_rename,
@@ -183,6 +183,11 @@ impl LiveIndex {
     pub fn with_index<R>(&self, f: impl FnOnce(&Index) -> R) -> R {
         let guard = self.index.read().unwrap_or_else(|e| e.into_inner());
         f(&guard)
+    }
+
+    /// 获取索引句柄的克隆（供内容扫描快照 / 界面在锁外读取索引）。
+    pub fn index_handle(&self) -> Arc<RwLock<Index>> {
+        Arc::clone(&self.index)
     }
 
     /// 停止监控线程并等待其退出（`Drop` 时也会调用）。
@@ -257,6 +262,18 @@ fn poll_volume(st: &mut VolumeState, config: &LiveConfig, index: &RwLock<Index>,
             if *next_usn == journal.next_usn {
                 return; // 无新记录
             }
+            // 该卷快照正被内容扫描持有（Arc 引用计数 > 1）：暂缓应用，游标不前移，
+            // 扫描结束后下一次轮询会一次性补齐这段时间的全部变更。
+            {
+                let guard = index.read().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .volumes
+                    .iter()
+                    .any(|v| v.drive == st.drive && Arc::strong_count(v) > 1)
+                {
+                    return;
+                }
+            }
             match read_changes(st.drive, journal.id, *next_usn) {
                 Ok((new_next, changes)) => {
                     let mut events = Vec::new();
@@ -264,7 +281,7 @@ fn poll_volume(st: &mut VolumeState, config: &LiveConfig, index: &RwLock<Index>,
                         let mut guard = index.write().unwrap_or_else(|e| e.into_inner());
                         if let Some(vol) = guard.volumes.iter_mut().find(|v| v.drive == st.drive) {
                             apply_changes(
-                                vol,
+                                Arc::make_mut(vol),
                                 st.drive,
                                 &changes,
                                 &mut st.pending_rename,

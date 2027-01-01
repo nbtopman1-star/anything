@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use crate::index::Index;
+use crate::index::{Index, VolumeIndex};
 use crate::query::{all_terms_match, find_first_match, parse_literal_query, Term};
 use crate::search::{entry_in_scope, ScopeDir};
 
@@ -55,6 +55,10 @@ pub struct Candidate {
 pub struct ContentHit {
     pub volume: u32,
     pub entry: u32,
+    /// 文件名（来自扫描时的卷快照）
+    pub name: String,
+    /// 完整路径（来自扫描时的卷快照）
+    pub path: String,
     /// 命中片段：文本/抽取正文为命中行，原始字节扫描为命中位置附近解码文本
     pub snippet: String,
 }
@@ -273,9 +277,10 @@ pub fn incurs_seek_penalty(drive: char) -> Option<bool> {
     }
 }
 
-/// 启动内容扫描。`candidates` 为候选文件快照；结果通过返回值的 `rx` 流式接收。
+/// 启动内容扫描。`volumes` 为卷索引快照（与 `candidates` 取自同一时刻的索引）；
+/// 结果通过返回值的 `rx` 流式接收，命中事件自带文件名与路径。
 pub fn start_content_scan(
-    index: Arc<Index>,
+    volumes: Vec<Arc<VolumeIndex>>,
     query: &str,
     candidates: Vec<Candidate>,
     opts: ContentOptions,
@@ -319,7 +324,7 @@ pub fn start_content_scan(
     let mut hdd_jobs: Vec<(u32, Vec<Candidate>)> = Vec::new();
     let mut ssd_queue: Vec<Candidate> = Vec::new();
     for (vi, cands) in by_volume {
-        let drive = index.volumes[vi as usize].drive;
+        let drive = volumes[vi as usize].drive;
         let is_hdd = incurs_seek_penalty(drive).unwrap_or(false);
         if is_hdd {
             hdd_jobs.push((vi, cands));
@@ -342,7 +347,7 @@ pub fn start_content_scan(
         let queue = Arc::new(Mutex::new(VecDeque::from(ssd_queue)));
         let n_workers = workers_total - hdd_jobs.len();
         for _ in 0..n_workers {
-            let index = Arc::clone(&index);
+            let vols = volumes.clone();
             let terms = Arc::clone(&terms);
             let needles = Arc::clone(&needles);
             let opts = Arc::clone(&opts);
@@ -353,7 +358,7 @@ pub fn start_content_scan(
             let remaining = Arc::clone(&remaining);
             std::thread::spawn(move || {
                 let mut ctx = WorkerCtx {
-                    index: &index,
+                    volumes: &vols,
                     terms: &terms,
                     needles: &needles,
                     opts: &opts,
@@ -390,7 +395,7 @@ pub fn start_content_scan(
 
     // HDD 卷：每盘一个线程，先按路径排序（提升目录局部性）再顺序扫描
     for (vi, cands) in hdd_jobs {
-        let index = Arc::clone(&index);
+        let vols = volumes.clone();
         let terms = Arc::clone(&terms);
         let needles = Arc::clone(&needles);
         let opts = Arc::clone(&opts);
@@ -399,14 +404,14 @@ pub fn start_content_scan(
         let tx = tx.clone();
         let remaining = Arc::clone(&remaining);
         std::thread::spawn(move || {
-            let vol = &index.volumes[vi as usize];
+            let vol = &vols[vi as usize];
             let mut ordered: Vec<(String, Candidate)> = cands
                 .par_iter()
                 .map(|c| (vol.path_of(c.entry as usize), *c))
                 .collect();
             ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             let mut ctx = WorkerCtx {
-                index: &index,
+                volumes: &vols,
                 terms: &terms,
                 needles: &needles,
                 opts: &opts,
@@ -445,7 +450,7 @@ fn finish_stats(progress: &Progress, stop: &AtomicBool) -> ContentStats {
 }
 
 struct WorkerCtx<'a> {
-    index: &'a Index,
+    volumes: &'a [Arc<VolumeIndex>],
     terms: &'a [Term],
     needles: &'a [RawNeedle],
     opts: &'a ContentOptions,
@@ -457,8 +462,9 @@ struct WorkerCtx<'a> {
 
 impl<'a> WorkerCtx<'a> {
     fn scan_candidate(&mut self, c: Candidate) {
-        let vol = &self.index.volumes[c.volume as usize];
+        let vol = &self.volumes[c.volume as usize];
         let entry = c.entry as usize;
+        let name = vol.name(entry).to_string();
         let path = vol.path_of(entry);
         let outcome = self.scan_path(&path);
         self.progress.files_done.fetch_add(1, Ordering::Relaxed);
@@ -474,6 +480,8 @@ impl<'a> WorkerCtx<'a> {
                 let _ = self.tx.send(ContentEvent::Hit(ContentHit {
                     volume: c.volume,
                     entry: c.entry,
+                    name,
+                    path,
                     snippet,
                 }));
             }

@@ -739,7 +739,7 @@ fn run_content_search(
         content::collect_scope_candidates(&index, &scope)
     };
 
-    let scan = content::start_content_scan(Arc::clone(&index), query, candidates, content_opts);
+    let scan = content::start_content_scan(index.volumes.clone(), query, candidates, content_opts);
     let total_candidates = scan.total_files();
     let limit = args.limit;
     let json = args.json;
@@ -813,22 +813,19 @@ fn run_content_search(
                         scan.stop();
                         continue;
                     }
-                    let path = index.volumes[hit.volume as usize].path_of(hit.entry as usize);
-                    println!("[文件名+内容] {}", path);
+                    println!("[文件名+内容] {}", hit.path);
                     println!("    {}", hit.snippet);
                     printed_rows += 1;
                 } else if printed_entries.contains(&key) {
                     // 已作为文件名命中显示：补充内容片段，标记为两者，不重复计数
-                    let path = index.volumes[hit.volume as usize].path_of(hit.entry as usize);
-                    println!("[文件名+内容] {}", path);
+                    println!("[文件名+内容] {}", hit.path);
                     println!("    {}", hit.snippet);
                 } else {
                     if limit > 0 && printed_rows >= limit {
                         scan.stop();
                         continue;
                     }
-                    let path = index.volumes[hit.volume as usize].path_of(hit.entry as usize);
-                    println!("[内容] {}", path);
+                    println!("[内容] {}", hit.path);
                     println!("    {}", hit.snippet);
                     printed_entries.insert(key);
                     printed_rows += 1;
