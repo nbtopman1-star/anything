@@ -87,7 +87,7 @@ pub fn list_fixed_ntfs_volumes() -> Vec<char> {
     out
 }
 
-fn open_volume(drive: char) -> Result<HANDLE, MftError> {
+pub(crate) fn open_volume(drive: char) -> Result<HANDLE, MftError> {
     let path = wide(&format!("\\\\.\\{}:", drive));
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
     let h = unsafe {

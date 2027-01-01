@@ -368,8 +368,8 @@ where
         extension_records: 0,
         extension_names: 0,
     };
-    let debug = std::env::var_os("PERCH_DEBUG").is_some();
-    let debug_recs: Vec<u64> = std::env::var("PERCH_DEBUG_REC")
+    let debug = std::env::var_os("ANYTHING_DEBUG").is_some();
+    let debug_recs: Vec<u64> = std::env::var("ANYTHING_DEBUG_REC")
         .ok()
         .map(|s| {
             s.split(',')

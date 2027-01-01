@@ -1,5 +1,5 @@
 [package]
-name = "perch-core"
+name = "anything-core"
 version.workspace = true
 edition.workspace = true
 

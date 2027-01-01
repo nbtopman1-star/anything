@@ -40,7 +40,22 @@ pub struct ScopeDir {
 }
 
 /// 把 `D:\docs\`、`D:/docs`、`D:` 之类的输入解析为过滤目录；无效返回 None。
+/// 路径存在时先解析为长路径（消除 8.3 短名、相对路径等别名），保证与索引中的名字一致。
 pub fn parse_scope(p: &str) -> Option<ScopeDir> {
+    let resolved;
+    let trimmed_len = p.trim_end_matches(|c| c == '\\' || c == '/').len();
+    let p = if trimmed_len > 2 {
+        match std::fs::canonicalize(p) {
+            Ok(c) => {
+                let s = c.to_string_lossy().into_owned();
+                resolved = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+                resolved.as_str()
+            }
+            Err(_) => p,
+        }
+    } else {
+        p
+    };
     let s = p.replace('/', "\\");
     let s = s.trim_end_matches('\\');
     let mut chars = s.chars();
@@ -156,6 +171,9 @@ pub fn search_filename(index: &Index, query: &str, opts: &SearchOptions) -> Sear
             let vol = &index.volumes[vi];
             let mut local: Vec<SearchHit> = Vec::new();
             for i in start..end {
+                if vol.is_deleted(i) {
+                    continue;
+                }
                 if opts.match_path {
                     let path = vol.path_of(i);
                     if !opts.scope.is_empty() && !entry_in_scope(vol, i, &opts.scope) {
@@ -264,11 +282,13 @@ mod tests {
             name_lens: Vec::new(),
             flags: Vec::new(),
             names: Vec::new(),
+            sibling: Vec::new(),
             record_map: Vec::new(),
             orphans: 0,
             dirs: 0,
             files: 0,
             reparse: 0,
+            deleted: 0,
             records_seen: 0,
             source: "test",
             elapsed: Duration::ZERO,

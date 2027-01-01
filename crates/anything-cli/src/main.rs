@@ -6,11 +6,12 @@ use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use perch_core::index::Index;
-use perch_core::search::{parse_scope, search_filename, HitKind, SearchOptions};
+use anything_core::index::Index;
+use anything_core::live::{LiveConfig, LiveEvent, LiveIndex};
+use anything_core::search::{parse_scope, search_filename, HitKind, SearchOptions};
 
 #[derive(Parser)]
-#[command(name = "perch", version, about = "Perch — 快速本地文件搜索")]
+#[command(name = "anything", version, about = "Anything — 快速本地文件搜索")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -24,6 +25,24 @@ enum Commands {
     Index(IndexArgs),
     /// 运行基准测试
     Bench(BenchArgs),
+    /// 实时监听文件系统变化（USN 日志）并输出事件
+    Watch(WatchArgs),
+}
+
+#[derive(Args)]
+struct WatchArgs {
+    /// 轮询间隔（毫秒）
+    #[arg(long = "interval-ms", default_value_t = 1000)]
+    interval_ms: u64,
+    /// 无 USN 日志的卷的定时整卷重扫间隔（秒）
+    #[arg(long = "rescan-secs", default_value_t = 300)]
+    rescan_secs: u64,
+    /// 运行多少秒后退出，0 表示一直运行（Ctrl+C 退出）
+    #[arg(long, default_value_t = 0)]
+    seconds: u64,
+    /// 每行输出一个 JSON 事件
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -95,7 +114,121 @@ fn main() -> ExitCode {
         Commands::Search(a) => run_search(a),
         Commands::Index(a) => run_index(a),
         Commands::Bench(a) => run_bench(a),
+        Commands::Watch(a) => run_watch(a),
     }
+}
+
+// ---------- watch ----------
+
+fn fmt_clock() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+fn event_json(ev: &LiveEvent) -> String {
+    let v = match ev {
+        LiveEvent::Created { drive, path } => serde_json::json!({
+            "time": fmt_clock(), "kind": "created", "drive": format!("{}:", drive), "path": path
+        }),
+        LiveEvent::Renamed { drive, old_path, new_path } => serde_json::json!({
+            "time": fmt_clock(), "kind": "renamed", "drive": format!("{}:", drive),
+            "old_path": old_path, "new_path": new_path
+        }),
+        LiveEvent::Deleted { drive, path } => serde_json::json!({
+            "time": fmt_clock(), "kind": "deleted", "drive": format!("{}:", drive), "path": path
+        }),
+        LiveEvent::Rescan { drive, reason, entries, elapsed_ms } => serde_json::json!({
+            "time": fmt_clock(), "kind": "rescan", "drive": format!("{}:", drive),
+            "reason": reason, "entries": entries, "elapsed_ms": elapsed_ms
+        }),
+        LiveEvent::Offline { drive, reason } => serde_json::json!({
+            "time": fmt_clock(), "kind": "offline", "drive": format!("{}:", drive), "reason": reason
+        }),
+        LiveEvent::Online { drive, entries, elapsed_ms } => serde_json::json!({
+            "time": fmt_clock(), "kind": "online", "drive": format!("{}:", drive),
+            "entries": entries, "elapsed_ms": elapsed_ms
+        }),
+        LiveEvent::Error { drive, message } => serde_json::json!({
+            "time": fmt_clock(), "kind": "error",
+            "drive": drive.map(|d| format!("{}:", d)), "message": message
+        }),
+    };
+    v.to_string()
+}
+
+fn event_text(ev: &LiveEvent) -> String {
+    match ev {
+        LiveEvent::Created { drive, path } => format!("+ [{}:] {}", drive, path),
+        LiveEvent::Renamed { drive, old_path, new_path } => {
+            format!("~ [{}:] {} -> {}", drive, old_path, new_path)
+        }
+        LiveEvent::Deleted { drive, path } => format!("- [{}:] {}", drive, path),
+        LiveEvent::Rescan { drive, reason, entries, elapsed_ms } => format!(
+            "* [{}:] 整卷重扫（{}）：{} 条，{:.0} ms",
+            drive, reason, fmt_num(*entries), elapsed_ms
+        ),
+        LiveEvent::Offline { drive, reason } => format!("! [{}:] 卷离线：{}", drive, reason),
+        LiveEvent::Online { drive, entries, elapsed_ms } => format!(
+            "* [{}:] 卷恢复：{} 条，{:.0} ms",
+            drive, fmt_num(*entries), elapsed_ms
+        ),
+        LiveEvent::Error { drive, message } => match drive {
+            Some(d) => format!("! [{}:] {}", d, message),
+            None => format!("! {}", message),
+        },
+    }
+}
+
+fn run_watch(args: WatchArgs) -> ExitCode {
+    use std::io::Write;
+    let config = LiveConfig {
+        poll_interval: Duration::from_millis(args.interval_ms.max(50)),
+        rescan_interval: Duration::from_secs(args.rescan_secs.max(1)),
+    };
+    let json = args.json;
+    let cb = move |ev: LiveEvent| {
+        if json {
+            println!("{}", event_json(&ev));
+        } else {
+            println!("[{}] {}", fmt_clock(), event_text(&ev));
+        }
+        let _ = std::io::stdout().flush();
+    };
+    let live = LiveIndex::start(config, Some(Box::new(cb)));
+    let empty = live.with_index(|idx| {
+        if idx.volumes.is_empty() {
+            true
+        } else {
+            let parts: Vec<String> = idx
+                .volumes
+                .iter()
+                .map(|v| format!("{}: {} 条", v.drive, fmt_num(v.alive_count())))
+                .collect();
+            eprintln!(
+                "已索引 {} 个卷（{}），开始监听变化（轮询间隔 {} ms）……",
+                idx.volumes.len(),
+                parts.join("，"),
+                args.interval_ms
+            );
+            false
+        }
+    });
+    if empty {
+        eprintln!("错误：未能索引任何 NTFS 卷（需要管理员权限）。");
+        return ExitCode::from(1);
+    }
+    if args.seconds > 0 {
+        let deadline = Instant::now() + Duration::from_secs(args.seconds);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        // 一直运行，直到 Ctrl+C 终止进程
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+    drop(live);
+    ExitCode::SUCCESS
 }
 
 // ---------- 通用格式化 ----------
@@ -251,7 +384,7 @@ fn run_index(args: IndexArgs) -> ExitCode {
         };
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
     } else {
-        println!("Perch 索引统计");
+        println!("Anything 索引统计");
         println!(
             "{:<4} {:<4} {:>12} {:>12} {:>10} {:>8} {:>6} {:>11} {:>11} {:>9}",
             "卷", "来源", "条目数", "文件数", "目录数", "重解析点", "孤儿", "名称内存", "索引内存", "耗时ms"
@@ -646,10 +779,10 @@ fn run_bench(args: BenchArgs) -> ExitCode {
             println!(
                 "{}  {:>8}  {:>8}  {:>6}  {:>10}  {:>10}",
                 pad_right("查询", qw),
-                pad_left("Perch", 8),
+                pad_left("Anything", 8),
                 pad_left("ES", 8),
                 pad_left("差", 6),
-                pad_left("Perch中位ms", 10),
+                pad_left("Anything中位ms", 10),
                 pad_left("ES进程ms", 10)
             );
             for q in &out.queries {

@@ -1,7 +1,0 @@
-//! Perch 核心：NTFS MFT 索引、查询匹配、文件名搜索与内容扫描。
-
-pub mod index;
-pub mod mft;
-pub mod mft_raw;
-pub mod query;
-pub mod search;
