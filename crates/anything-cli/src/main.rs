@@ -1,14 +1,17 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use anything_core::content::{self, ContentEvent, ContentOptions, ContentStats};
 use anything_core::index::Index;
 use anything_core::live::{LiveConfig, LiveEvent, LiveIndex};
-use anything_core::search::{parse_scope, search_filename, HitKind, SearchOptions};
+use anything_core::search::{parse_scope, search_filename, HitKind, SearchOptions, ScopeDir};
 
 #[derive(Parser)]
 #[command(name = "anything", version, about = "Anything — 快速本地文件搜索")]
@@ -53,12 +56,21 @@ struct SearchArgs {
     /// 按文件名搜索（默认）
     #[arg(long)]
     name: bool,
-    /// 按文件内容搜索（M3 实现）
+    /// 按文件内容搜索（与 --name 同用时默认任一满足，加 --all 为同时满足）
     #[arg(long)]
     content: bool,
-    /// 同时满足文件名与内容（交集）
+    /// 同时满足文件名与内容（交集，需同时给出 --name 与 --content）
     #[arg(long)]
     all: bool,
+    /// 内容扫描单文件大小上限（MB），0 表示不限
+    #[arg(long = "max-size-mb", default_value_t = 64)]
+    max_size_mb: u64,
+    /// 内容扫描时也扫描二进制文件（原始字节，含图片/视频/压缩包/可执行文件）
+    #[arg(long = "scan-binary")]
+    scan_binary: bool,
+    /// 内容扫描工作线程数，0 表示自动（SSD 用物理核数，HDD 每盘 1 线程）
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
     /// 区分大小写
     #[arg(long)]
     case: bool,
@@ -443,15 +455,15 @@ struct Row {
     size: Option<u64>,
     modified: Option<std::time::SystemTime>,
     kind: HitKind,
+    snippet: Option<String>,
 }
 
 fn run_search(args: SearchArgs) -> ExitCode {
-    if args.content {
-        eprintln!("错误：内容搜索将在 M3 实现，M1 仅支持文件名搜索。");
-        return ExitCode::from(2);
-    }
-    if args.all {
-        eprintln!("提示：--all 需要同时开启文件名与内容两个维度；当前仅文件名搜索，忽略 --all。");
+    let content_mode = args.content;
+    let name_mode = args.name || !content_mode;
+    let both_and = args.name && args.content && args.all;
+    if args.all && !both_and {
+        eprintln!("提示：--all 需要同时开启 --name 和 --content；已忽略 --all。");
     }
     let query = args.query.join(" ");
     let query = query.trim();
@@ -461,7 +473,7 @@ fn run_search(args: SearchArgs) -> ExitCode {
     }
 
     let t_index = Instant::now();
-    let index = Index::build_all();
+    let index = Arc::new(Index::build_all());
     let index_ms = t_index.elapsed().as_secs_f64() * 1000.0;
     if index.volumes.is_empty() {
         eprintln!("错误：未能索引任何 NTFS 卷（需要管理员权限）。");
@@ -481,6 +493,9 @@ fn run_search(args: SearchArgs) -> ExitCode {
             Some(sc) => scope.push(sc),
             None => eprintln!("警告：忽略无效的路径过滤 {s}（需为 X:\\目录 形式）"),
         }
+    }
+    if content_mode {
+        return run_content_search(index, query, &args, scope, index_ms, name_mode, both_and);
     }
     let opts = SearchOptions {
         case_sensitive: args.case,
@@ -511,6 +526,7 @@ fn run_search(args: SearchArgs) -> ExitCode {
             size,
             modified,
             kind: h.kind,
+            snippet: None,
         });
     }
 
@@ -596,6 +612,314 @@ fn run_search(args: SearchArgs) -> ExitCode {
         fmt_num(outcome.scanned_entries),
         index_ms
     );
+    ExitCode::SUCCESS
+}
+
+// ---------- content search ----------
+
+#[derive(Serialize)]
+struct JsonRow {
+    name: String,
+    path: String,
+    size: Option<u64>,
+    modified: Option<String>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippet: Option<String>,
+}
+
+fn row_to_json(r: &Row) -> JsonRow {
+    JsonRow {
+        name: r.name.clone(),
+        path: r.path.clone(),
+        size: r.size,
+        modified: r.modified.map(|t| fmt_time(Some(t))),
+        kind: r.kind.as_str(),
+        snippet: r.snippet.clone(),
+    }
+}
+
+fn build_row(
+    index: &Index,
+    volume: u32,
+    entry: u32,
+    kind: HitKind,
+    snippet: Option<String>,
+    with_meta: bool,
+) -> Row {
+    let vol = &index.volumes[volume as usize];
+    let name = vol.name(entry as usize).to_string();
+    let path = vol.path_of(entry as usize);
+    let (size, modified) = if with_meta {
+        let meta = std::fs::metadata(&path).ok();
+        (
+            meta.as_ref().map(|m| m.len()),
+            meta.as_ref().and_then(|m| m.modified().ok()),
+        )
+    } else {
+        (None, None)
+    };
+    Row {
+        name,
+        path,
+        size,
+        modified,
+        kind,
+        snippet,
+    }
+}
+
+fn cmp_row_name(a: &Row, b: &Row) -> std::cmp::Ordering {
+    let al = a.name.to_lowercase();
+    let bl = b.name.to_lowercase();
+    al.cmp(&bl).then_with(|| a.path.cmp(&b.path))
+}
+
+fn print_scan_progress(p: &content::ProgressSnapshot) {
+    use std::io::Write;
+    let pct = if p.total_files > 0 {
+        p.files_done as f64 * 100.0 / p.total_files as f64
+    } else {
+        100.0
+    };
+    eprint!(
+        "\r扫描中 {}/{} ({:.1}%) 读取 {} 命中 {} 跳过二进制 {} 跳过超大 {} 错误 {} 用时 {:.1}s",
+        fmt_num(p.files_done as usize),
+        fmt_num(p.total_files as usize),
+        pct,
+        fmt_bytes(p.bytes_scanned),
+        fmt_num(p.hits as usize),
+        fmt_num(p.skipped_binary as usize),
+        fmt_num(p.skipped_big as usize),
+        fmt_num(p.errors as usize),
+        p.elapsed.as_secs_f64()
+    );
+    let _ = std::io::stderr().flush();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_content_search(
+    index: Arc<Index>,
+    query: &str,
+    args: &SearchArgs,
+    scope: Vec<ScopeDir>,
+    index_ms: f64,
+    name_mode: bool,
+    both_and: bool,
+) -> ExitCode {
+    let name_opts = SearchOptions {
+        case_sensitive: args.case,
+        match_path: args.match_path,
+        scope: scope.clone(),
+        limit: 0,
+    };
+    let content_opts = ContentOptions {
+        case_sensitive: args.case,
+        max_file_size: args.max_size_mb.saturating_mul(1024 * 1024),
+        scan_binary: args.scan_binary,
+        threads: args.threads,
+        // 交集模式下候选集就是文件名命中集，核心层直接按显示上限提前停止
+        limit: if both_and && args.limit > 0 { args.limit } else { 0 },
+    };
+
+    // 文件名命中：交集模式用作候选集；并集模式用于去重与"两者"标记
+    let mut name_hits: Vec<(u32, u32)> = Vec::new();
+    let mut name_set: HashSet<(u32, u32)> = HashSet::new();
+    if name_mode {
+        let out = search_filename(&index, query, &name_opts);
+        for h in &out.hits {
+            name_hits.push((h.volume, h.entry));
+            name_set.insert((h.volume, h.entry));
+        }
+    }
+    let candidates = if both_and {
+        content::candidates_from_entries(&index, name_hits.iter().copied())
+    } else {
+        content::collect_scope_candidates(&index, &scope)
+    };
+
+    let scan = content::start_content_scan(Arc::clone(&index), query, candidates, content_opts);
+    let total_candidates = scan.total_files();
+    let limit = args.limit;
+    let json = args.json;
+
+    // JSON 模式收集
+    struct Collected {
+        volume: u32,
+        entry: u32,
+        kind: HitKind,
+        snippet: Option<String>,
+    }
+    let mut collected: Vec<Collected> = Vec::new();
+    let mut collected_pos: HashMap<(u32, u32), usize> = HashMap::new();
+
+    // 文本模式流式输出
+    let mut printed_rows = 0usize;
+    let mut printed_entries: HashSet<(u32, u32)> = HashSet::new();
+    if name_mode && !both_and {
+        for &(volume, entry) in &name_hits {
+            if json {
+                collected_pos.insert((volume, entry), collected.len());
+                collected.push(Collected {
+                    volume,
+                    entry,
+                    kind: HitKind::Filename,
+                    snippet: None,
+                });
+            } else {
+                if limit > 0 && printed_rows >= limit {
+                    scan.stop();
+                    break;
+                }
+                let path = index.volumes[volume as usize].path_of(entry as usize);
+                println!("[文件名] {}", path);
+                printed_entries.insert((volume, entry));
+                printed_rows += 1;
+            }
+        }
+    }
+
+    let mut last_progress = Instant::now();
+    let mut progress_shown = false;
+    let mut stats: Option<ContentStats> = None;
+    loop {
+        match scan.rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ContentEvent::Hit(hit)) => {
+                let key = (hit.volume, hit.entry);
+                if json {
+                    if both_and {
+                        collected_pos.insert(key, collected.len());
+                        collected.push(Collected {
+                            volume: hit.volume,
+                            entry: hit.entry,
+                            kind: HitKind::Both,
+                            snippet: Some(hit.snippet),
+                        });
+                    } else if let Some(&pos) = collected_pos.get(&key) {
+                        collected[pos].kind = HitKind::Both;
+                        collected[pos].snippet = Some(hit.snippet);
+                    } else {
+                        collected_pos.insert(key, collected.len());
+                        collected.push(Collected {
+                            volume: hit.volume,
+                            entry: hit.entry,
+                            kind: HitKind::Content,
+                            snippet: Some(hit.snippet),
+                        });
+                    }
+                } else if both_and {
+                    if limit > 0 && printed_rows >= limit {
+                        scan.stop();
+                        continue;
+                    }
+                    let path = index.volumes[hit.volume as usize].path_of(hit.entry as usize);
+                    println!("[文件名+内容] {}", path);
+                    println!("    {}", hit.snippet);
+                    printed_rows += 1;
+                } else if printed_entries.contains(&key) {
+                    // 已作为文件名命中显示：补充内容片段，标记为两者，不重复计数
+                    let path = index.volumes[hit.volume as usize].path_of(hit.entry as usize);
+                    println!("[文件名+内容] {}", path);
+                    println!("    {}", hit.snippet);
+                } else {
+                    if limit > 0 && printed_rows >= limit {
+                        scan.stop();
+                        continue;
+                    }
+                    let path = index.volumes[hit.volume as usize].path_of(hit.entry as usize);
+                    println!("[内容] {}", path);
+                    println!("    {}", hit.snippet);
+                    printed_entries.insert(key);
+                    printed_rows += 1;
+                }
+            }
+            Ok(ContentEvent::Done(s)) => {
+                stats = Some(s);
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !json && last_progress.elapsed() >= Duration::from_millis(500) {
+                    print_scan_progress(&scan.progress());
+                    last_progress = Instant::now();
+                    progress_shown = true;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if progress_shown {
+        eprintln!();
+    }
+    let stats = stats.unwrap_or_else(|| {
+        let p = scan.progress();
+        ContentStats {
+            files_done: p.files_done,
+            bytes_scanned: p.bytes_scanned,
+            hits: p.hits,
+            skipped_binary: p.skipped_binary,
+            skipped_big: p.skipped_big,
+            errors: p.errors,
+            elapsed: p.elapsed,
+            stopped: true,
+        }
+    });
+
+    if json {
+        let mut rows: Vec<Row> = collected
+            .into_iter()
+            .map(|c| build_row(&index, c.volume, c.entry, c.kind, c.snippet, true))
+            .collect();
+        rows.sort_by(cmp_row_name);
+        let total_matches = rows.len();
+        if limit > 0 && rows.len() > limit {
+            rows.truncate(limit);
+        }
+        #[derive(Serialize)]
+        struct Out {
+            index_ms: f64,
+            scan_ms: f64,
+            candidates: u64,
+            files_done: u64,
+            bytes_scanned: u64,
+            skipped_binary: u64,
+            skipped_big: u64,
+            errors: u64,
+            total_matches: usize,
+            shown: usize,
+            results: Vec<JsonRow>,
+        }
+        let out = Out {
+            index_ms,
+            scan_ms: stats.elapsed.as_secs_f64() * 1000.0,
+            candidates: total_candidates,
+            files_done: stats.files_done,
+            bytes_scanned: stats.bytes_scanned,
+            skipped_binary: stats.skipped_binary,
+            skipped_big: stats.skipped_big,
+            errors: stats.errors,
+            total_matches,
+            shown: rows.len(),
+            results: rows.iter().map(row_to_json).collect(),
+        };
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        if printed_rows == 0 {
+            println!("（无结果）");
+        }
+        eprintln!(
+            "内容扫描完成：候选 {}，处理 {}，读取 {}，命中 {}，跳过二进制 {}，跳过超大 {}，错误 {}，用时 {:.2}s，索引构建 {:.0} ms",
+            fmt_num(total_candidates as usize),
+            fmt_num(stats.files_done as usize),
+            fmt_bytes(stats.bytes_scanned),
+            fmt_num(stats.hits as usize),
+            fmt_num(stats.skipped_binary as usize),
+            fmt_num(stats.skipped_big as usize),
+            fmt_num(stats.errors as usize),
+            stats.elapsed.as_secs_f64(),
+            index_ms
+        );
+    }
     ExitCode::SUCCESS
 }
 

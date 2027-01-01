@@ -142,14 +142,48 @@ impl Term {
             plain_folded,
         }
     }
+
+    fn parse_literal(word: &str) -> Term {
+        let plain_ascii_lower = if word.is_ascii() {
+            Some(word.bytes().map(|b| b.to_ascii_lowercase()).collect())
+        } else {
+            None
+        };
+        let plain_folded = if !word.is_ascii() {
+            Some(word.chars().flat_map(|c| c.to_lowercase()).collect())
+        } else {
+            None
+        };
+        Term {
+            text: word.to_string(),
+            has_wildcard: false,
+            pattern: Vec::new(),
+            pattern_raw: Vec::new(),
+            pattern_ascii: true,
+            pattern_raw_ascii: true,
+            pattern_has_anychar: false,
+            fast: FastWildcard::None,
+            plain_ascii_lower,
+            plain_folded,
+        }
+    }
 }
 
-/// 把查询串解析为关键词列表（按空白分割）。
+/// 把查询串解析为关键词列表（按空白分割，支持 `*` `?` 通配符）。
 pub fn parse_query(query: &str) -> Vec<Term> {
     query
         .split_whitespace()
         .filter(|w| !w.is_empty())
         .map(Term::parse)
+        .collect()
+}
+
+/// 把查询串解析为字面量关键词列表（`*` `?` 也按普通字符处理，用于内容搜索）。
+pub fn parse_literal_query(query: &str) -> Vec<Term> {
+    query
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .map(Term::parse_literal)
         .collect()
 }
 
@@ -180,15 +214,15 @@ pub fn term_matches(term: &Term, text: &str, case_sensitive: bool) -> bool {
     }
 }
 
-/// ASCII 大小写不敏感子串搜索。对 UTF-8 文本同样安全：非 ASCII 字节均 ≥ 0x80，
-/// 不会与 ASCII 关键词字节混淆。
-fn find_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+/// ASCII 大小写不敏感子串搜索，返回命中起始字节偏移。
+/// 对 UTF-8 文本同样安全：非 ASCII 字节均 ≥ 0x80，不会与 ASCII 关键词字节混淆。
+pub(crate) fn find_ascii_ci_pos(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let n = needle_lower.len();
     if n == 0 {
-        return true;
+        return Some(0);
     }
     if n > hay.len() {
-        return false;
+        return None;
     }
     let first = needle_lower[0];
     let first_upper = first.to_ascii_uppercase();
@@ -200,18 +234,74 @@ fn find_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
             memchr::memchr2(first, first_upper, &hay[pos..])
         };
         let Some(rel) = idx else {
-            return false;
+            return None;
         };
         let start = pos + rel;
         if start + n > hay.len() {
-            return false;
+            return None;
         }
         if hay[start..start + n].eq_ignore_ascii_case(needle_lower) {
-            return true;
+            return Some(start);
         }
         pos = start + 1;
     }
-    false
+    None
+}
+
+fn find_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    find_ascii_ci_pos(hay, needle_lower).is_some()
+}
+
+/// 非 ASCII 关键词（已折叠为小写）在文本中的位置：返回原文中的起始字节偏移。
+fn find_folded_pos(text: &str, folded_needle: &str) -> Option<usize> {
+    if folded_needle.is_empty() {
+        return Some(0);
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut map: Vec<usize> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            folded.push(lc);
+            map.push(byte_idx);
+        }
+    }
+    let pos = folded.find(folded_needle)?;
+    let char_idx = folded[..pos].chars().count();
+    map.get(char_idx).copied()
+}
+
+/// 返回任一关键词在文本中最早命中的字节偏移（用于提取命中片段）。
+pub fn find_first_match(terms: &[Term], text: &str, case_sensitive: bool) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for t in terms {
+        if t.has_wildcard {
+            continue;
+        }
+        let pos = if case_sensitive {
+            memchr::memmem::find(text.as_bytes(), t.text.as_bytes())
+        } else if let Some(needle) = &t.plain_ascii_lower {
+            find_ascii_ci_pos(text.as_bytes(), needle)
+        } else if let Some(folded) = &t.plain_folded {
+            if text.is_ascii() {
+                if folded.is_ascii() {
+                    find_ascii_ci_pos(text.as_bytes(), folded.as_bytes())
+                } else {
+                    None
+                }
+            } else {
+                find_folded_pos(text, folded)
+            }
+        } else {
+            None
+        };
+        if let Some(p) = pos {
+            best = Some(match best {
+                Some(b) => b.min(p),
+                None => p,
+            });
+        }
+    }
+    best
 }
 
 fn wildcard_match(term: &Term, text: &str, case_sensitive: bool) -> bool {

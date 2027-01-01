@@ -105,7 +105,7 @@ fn name_eq_ci(name: &str, seg_lower: &str) -> bool {
 }
 
 /// 判断条目是否位于任一过滤目录之下（不构造完整路径，零分配）。
-fn entry_in_scope(vol: &VolumeIndex, entry: usize, scopes: &[ScopeDir]) -> bool {
+pub(crate) fn entry_in_scope(vol: &VolumeIndex, entry: usize, scopes: &[ScopeDir]) -> bool {
     for sc in scopes {
         if sc.drive != vol.drive {
             continue;
