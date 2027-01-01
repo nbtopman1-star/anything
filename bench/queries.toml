@@ -1,0 +1,73 @@
+# Perch 基准查询集
+# filename：50 条文件名查询（英文/中文、精确名、子串、通配符、多关键词、无结果混合）
+# content：5–10 条内容查询（M3 起使用，M5 时根据盘上实际数据最终确定）
+
+filename = [
+  # 英文子串（15）
+  "readme",
+  "license",
+  "config",
+  "settings",
+  "main.rs",
+  "lib.rs",
+  "Cargo.toml",
+  "package.json",
+  "index.html",
+  "setup",
+  "install",
+  "error",
+  "test",
+  "backup",
+  "data",
+  # 精确文件名与多关键词（5）
+  "kernel32",
+  "notepad",
+  "vcruntime",
+  "readme txt",
+  "everything",
+  # 通配符（15）
+  "*.dll",
+  "*.exe",
+  "*.sys",
+  "*.txt",
+  "*.log",
+  "*.pdf",
+  "*.docx",
+  "*.xlsx",
+  "*.png",
+  "*.jpg",
+  "*.rs",
+  "*.py",
+  "*.js",
+  "*.json",
+  "*.toml",
+  # 通配符续（5）
+  "*.ini",
+  "*.md",
+  "*.xml",
+  "*.zip",
+  "*.mp4",
+  # 中文（8）
+  "微信",
+  "梦幻西游",
+  "课件",
+  "报告",
+  "会议",
+  "设计",
+  "安装",
+  "文档",
+  # 无结果或极少结果（2）
+  "zzqx_no_such_file",
+  "zzqx_no_such_file_*.tmp",
+]
+
+content = [
+  "function",
+  "TODO",
+  "password",
+  "error",
+  "import",
+  "README",
+  "配置",
+  "会议纪要",
+]
