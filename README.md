@@ -22,6 +22,7 @@ Windows 本地文件搜索工具：按文件名（MFT 内存索引，即时返�
   - SSD 卷全并发（默认物理核数），HDD 卷每盘单线程按路径排序顺序读；`--all` 交集模式下候选集 = 文件名命中集
 - **M4（已完成）**：egui/eframe 桌面 GUI（`anything-gui.exe`）
   - 中文界面，启动时加载系统微软雅黑（回退等线/黑体/宋体）；单窗口，关窗即退，不做托盘/开机自启/全局热键
+  - 应用图标：蓝色圆角方形底 + 白色放大镜 + 镜片内文件线条（`assets/make_icon.py` 生成多尺寸 `.ico`/`.png`/`.rgba`）；两个 exe 由 `build.rs` 调用 windres 嵌入 `.ico`，GUI 另设运行时窗口图标
   - 搜索框自动聚焦、输入即搜（防抖 50ms）；两个勾选框"文件名 / 内容"独立勾选（可只勾其一或都勾，都不勾时不搜索并提示），都勾时显示"任一满足 / 同时满足"切换；另有 区分大小写 / 匹配路径 / 扫描二进制 选项
   - 文件名结果边打边出；内容部分按 Enter 或"搜索内容"按钮开始（编辑查询词或 Esc 立即中止）；结果流式追加并实时按当前排序键插入
   - 虚拟结果表：名称 / 路径 / 大小 / 修改时间 / 命中类型 五列，列头点击排序（默认名称升序；大小/修改时间排序在结果超过 2 万条时忽略，路径排序超过 30 万条时忽略并提示）；同一文件只占一行，命中类型为 文件名 / 内容 / 两者；名称列高亮关键词；名称列文件名左侧与预览面板显示文件图标（按类型取 Windows 系统图标，32×32 取、16×16 显示，仅可见行懒加载并缓存）；大小/修改时间仅对可见行惰性 stat
@@ -98,5 +99,6 @@ anything bench --content --scan-binary --max-size-mb 0  # 内容查询时扫描�
 - `crates/anything-cli`：`anything` 命令行（`search` / `index` / `bench` / `watch`）
 - `crates/anything-gui`：`anything-gui` 桌面界面（egui/eframe，虚拟结果表、实时内容流、配置持久化）
 - `bench/queries.toml`：基准查询集
+- `assets/`：应用图标（`make_icon.py` 生成脚本、`anything.ico`、`anything.png`、`anything_64.rgba`）与 exe 图标嵌入脚本 `embed_icon.rs`
 - `GLOSSARY.md`、`docs/adr/`：领域词汇表与架构决策记录
 - `docs/benchmarks.md`：基准测试记录

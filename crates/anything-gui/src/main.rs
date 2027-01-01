@@ -1631,11 +1631,18 @@ fn open_containing_folder(path: &str) {
 
 fn main() -> eframe::Result {
     let cfg = load_config();
+    // 运行时窗口图标（标题栏/任务栏），与 exe 内嵌图标同源（assets/make_icon.py 生成）
+    let icon = egui::IconData {
+        rgba: include_bytes!("../../../assets/anything_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([cfg.window_w, cfg.window_h])
             .with_min_inner_size([640.0, 420.0])
-            .with_title("Anything"),
+            .with_title("Anything")
+            .with_icon(Arc::new(icon)),
         ..Default::default()
     };
     eframe::run_native(
