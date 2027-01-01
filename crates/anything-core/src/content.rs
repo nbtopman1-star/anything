@@ -516,8 +516,10 @@ impl<'a> WorkerCtx<'a> {
             return FileOutcome::SkippedBig;
         }
         self.buf.clear();
-        if self.buf.capacity() < size as usize {
-            self.buf.reserve(size as usize - self.buf.capacity());
+        // 预留缓冲上限 4MB：小文件一次到位，大文件按需增长，避免每个工作线程长期占着几十 MB
+        let want = (size as usize).min(4 << 20);
+        if self.buf.capacity() < want {
+            self.buf.reserve(want - self.buf.capacity());
         }
         // 先读前 8KB 预判：纯二进制且未开启 scan_binary 时直接跳过，不必读完整文件
         const HEAD: usize = 8192;

@@ -61,13 +61,26 @@ filename = [
   "zzqx_no_such_file_*.tmp",
 ]
 
-content = [
-  "function",
-  "TODO",
-  "password",
-  "error",
-  "import",
-  "README",
-  "配置",
-  "会议纪要",
-]
+# 内容查询（5 条）：每条指定查询词与固定目录（M5 定稿）
+# 目录 A：微信文档目录（docx/xlsx/pptx/pdf/doc/xls 混合，SSD）
+# 目录 B：D:\Program Files（二进制与文本混合，SSD）
+
+[[content]]
+query = "用户"
+path = 'D:\WeChat Files\WeChat Files\wxid_2075320753312\FileStorage\File\2025-07'
+
+[[content]]
+query = "部署"
+path = 'D:\WeChat Files\WeChat Files\wxid_2075320753312\FileStorage\File\2025-07'
+
+[[content]]
+query = "license"
+path = 'D:\Program Files'
+
+[[content]]
+query = "function"
+path = 'D:\Program Files'
+
+[[content]]
+query = "error"
+path = 'D:\Program Files'

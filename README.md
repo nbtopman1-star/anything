@@ -29,7 +29,12 @@ Windows 本地文件搜索工具：按文件名（MFT 内存索引，即时返�
   - 底部命中片段预览（选中内容命中时显示命中行）；状态栏显示结果数、文件名/内容/两者计数、索引条目数与卷数、内容扫描进度与统计
   - 后台 USN 实时更新索引；内容扫描持有卷索引快照（`Arc<VolumeIndex>`），扫描期间该卷 USN 应用暂缓、扫描结束后一次性补齐，互不干扰
   - 配置持久化：`%APPDATA%\anything\config.toml`（窗口尺寸、勾选与交集、排序、大小上限、扫描二进制等），关窗时保存
-- M5：与 Everything 完整基准对比与调优（计划中）
+- **M5（已完成）**：与 Everything 完整基准对比与调优（结果见 `docs/benchmarks.md`）
+  - 文件名：50 条查询命中数与 Everything 49/50 完全一致，中位数 6.30 ms（P95 9.68 ms）
+  - 内容：5 条固定查询（中文文档目录 + `D:\Program Files`）比 Everything 1.4 内容搜索快 **11–21 倍**（996–2,901 ms vs 21,041–37,797 ms），且能抽取 docx/xlsx/pptx/pdf 正文
+  - 冷启动 2.96 s（Everything 10.7 s）；常驻内存 128 MB / 169 MB（Everything 240 MB / 227 MB）
+  - 增量更新延迟 155–375 ms（默认 USN 轮询调为 500 ms）；内容扫描缓冲预分配上限 4 MB
+  - `anything bench --content --compare-es tools/es/es.exe` 一条命令复现全部对照（需 Everything 运行中）
 
 ## 构建
 
@@ -78,9 +83,11 @@ anything search "*" --path D:\ --limit 0 --paths-only
 anything watch
 anything watch --seconds 10 --interval-ms 200 --json
 
-# 基准测试（可选与 Everything es.exe 对照命中数）
+# 基准测试（可选与 Everything es.exe 对照命中数；Everything 需在运行中）
 anything bench --queries bench/queries.toml --runs 5
 anything bench --compare-es tools/es/es.exe
+anything bench --content --compare-es tools/es/es.exe   # 含 [[content]] 内容查询对照
+anything bench --content --scan-binary --max-size-mb 0  # 内容查询时扫描二进制、不限大小
 ```
 
 内容搜索的流式输出与进度显示在 stderr，结果在 stdout；`--json` 时输出单个 JSON 对象。

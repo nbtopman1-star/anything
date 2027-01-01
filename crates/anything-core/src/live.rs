@@ -26,7 +26,7 @@ pub struct LiveConfig {
 impl Default for LiveConfig {
     fn default() -> Self {
         LiveConfig {
-            poll_interval: Duration::from_secs(1),
+            poll_interval: Duration::from_millis(500),
             rescan_interval: Duration::from_secs(300),
         }
     }

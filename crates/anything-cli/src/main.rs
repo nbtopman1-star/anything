@@ -35,7 +35,7 @@ enum Commands {
 #[derive(Args)]
 struct WatchArgs {
     /// 轮询间隔（毫秒）
-    #[arg(long = "interval-ms", default_value_t = 1000)]
+    #[arg(long = "interval-ms", default_value_t = 500)]
     interval_ms: u64,
     /// 无 USN 日志的卷的定时整卷重扫间隔（秒）
     #[arg(long = "rescan-secs", default_value_t = 300)]
@@ -115,6 +115,18 @@ struct BenchArgs {
     /// 与 Everything 命令行 es.exe 对照：对每条查询运行 `es.exe -get-result-count`
     #[arg(long = "compare-es")]
     compare_es: Option<PathBuf>,
+    /// 同时运行查询集中的内容查询（[[content]] 条目，每条指定查询词与目录）
+    #[arg(long)]
+    content: bool,
+    /// 每条内容查询运行次数
+    #[arg(long = "content-runs", default_value_t = 1)]
+    content_runs: usize,
+    /// 内容查询时扫描二进制文件（原始字节）
+    #[arg(long = "scan-binary")]
+    scan_binary: bool,
+    /// 内容查询单文件大小上限（MB），0 表示不限
+    #[arg(long = "max-size-mb", default_value_t = 64)]
+    max_size_mb: u64,
     /// 以 JSON 输出
     #[arg(long)]
     json: bool,
@@ -927,8 +939,29 @@ struct QueryFile {
     #[serde(default)]
     filename: Vec<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    content: Vec<String>,
+    content: Vec<ContentQuery>,
+}
+
+#[derive(Deserialize, Clone)]
+struct ContentQuery {
+    query: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct BenchContentOut {
+    query: String,
+    path: String,
+    matches: usize,
+    elapsed_ms: f64,
+    files_done: u64,
+    bytes_scanned: u64,
+    skipped_binary: u64,
+    skipped_big: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    es_matches: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    es_ms: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -960,6 +993,8 @@ struct BenchSummaryOut {
 struct BenchOut {
     queries: Vec<BenchQueryOut>,
     summary: BenchSummaryOut,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    content: Vec<BenchContentOut>,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -1074,9 +1109,106 @@ fn run_bench(args: BenchArgs) -> ExitCode {
         p99_ms: percentile(&all_sorted, 99.0),
         max_ms: *all_sorted.last().unwrap_or(&0.0),
     };
+    // 内容查询基准（可选）
+    let mut content_out: Vec<BenchContentOut> = Vec::new();
+    if args.content {
+        if qf.content.is_empty() {
+            eprintln!("提示：查询集中没有 [[content]] 内容查询条目。");
+        }
+        let copts = ContentOptions {
+            case_sensitive: false,
+            max_file_size: args.max_size_mb.saturating_mul(1024 * 1024),
+            scan_binary: args.scan_binary,
+            threads: 0,
+            limit: 0,
+        };
+        for cq in &qf.content {
+            let Some(sc) = parse_scope(&cq.path) else {
+                eprintln!("警告：内容查询路径无效，已跳过：{}", cq.path);
+                continue;
+            };
+            let scope = vec![sc];
+            let candidates = content::collect_scope_candidates(&index, &scope);
+            let cruns = args.content_runs.max(1);
+            let mut samples: Vec<f64> = Vec::with_capacity(cruns);
+            let mut hits = 0usize;
+            let mut last_stats: Option<ContentStats> = None;
+            for _ in 0..cruns {
+                let scan = content::start_content_scan(
+                    index.volumes.clone(),
+                    &cq.query,
+                    candidates.clone(),
+                    copts.clone(),
+                );
+                let mut h = 0usize;
+                let mut done: Option<ContentStats> = None;
+                loop {
+                    match scan.rx.recv() {
+                        Ok(ContentEvent::Hit(_)) => h += 1,
+                        Ok(ContentEvent::Done(st)) => {
+                            done = Some(st);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(st) = done {
+                    samples.push(st.elapsed.as_secs_f64() * 1000.0);
+                    last_stats = Some(st);
+                }
+                hits = h;
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let elapsed_ms = median(&samples);
+            let (es_matches, es_ms) = match &args.compare_es {
+                Some(es_path) => {
+                    let t = Instant::now();
+                    let out = std::process::Command::new(es_path)
+                        .arg("-get-result-count")
+                        .arg("-path")
+                        .arg(&cq.path)
+                        .arg(format!("content:{}", cq.query))
+                        .output();
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    let count = out.ok().and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    });
+                    (count, Some(ms))
+                }
+                None => (None, None),
+            };
+            let st = last_stats.unwrap_or(ContentStats {
+                files_done: 0,
+                bytes_scanned: 0,
+                hits: hits as u64,
+                skipped_binary: 0,
+                skipped_big: 0,
+                errors: 0,
+                elapsed: Duration::ZERO,
+                stopped: false,
+            });
+            content_out.push(BenchContentOut {
+                query: cq.query.clone(),
+                path: cq.path.clone(),
+                matches: hits,
+                elapsed_ms,
+                files_done: st.files_done,
+                bytes_scanned: st.bytes_scanned,
+                skipped_binary: st.skipped_binary,
+                skipped_big: st.skipped_big,
+                es_matches,
+                es_ms,
+            });
+        }
+    }
+
     let out = BenchOut {
         queries: per_query,
         summary,
+        content: content_out,
     };
 
     if args.json {
@@ -1147,6 +1279,57 @@ fn run_bench(args: BenchArgs) -> ExitCode {
             "汇总（{} 个查询 × {} 次 = {} 样本）：中位数 {:.3} ms，平均 {:.3} ms，P95 {:.3} ms，P99 {:.3} ms，最大 {:.3} ms",
             s.query_count, s.runs, s.samples, s.median_ms, s.mean_ms, s.p95_ms, s.p99_ms, s.max_ms
         );
+        if !out.content.is_empty() {
+            println!();
+            println!(
+                "内容查询基准（每查询 {} 次；Anything 为进程内扫描计时，ES 为 es.exe 端到端耗时）",
+                args.content_runs.max(1)
+            );
+            let cqw = out
+                .content
+                .iter()
+                .map(|c| UnicodeWidthStr::width(c.query.as_str()))
+                .max()
+                .unwrap_or(4)
+                .clamp(8, 24);
+            let pw = 34usize;
+            println!(
+                "{}  {}  {:>9}  {:>9}  {:>7}  {:>12}  {:>10}  {:>7}",
+                pad_right("查询", cqw),
+                pad_right("目录", pw),
+                pad_left("Anything", 9),
+                pad_left("ES", 9),
+                pad_left("差", 7),
+                pad_left("Anything ms", 12),
+                pad_left("ES ms", 10),
+                pad_left("加速比", 7)
+            );
+            for c in &out.content {
+                let es = c.es_matches;
+                let diff = es
+                    .map(|e| c.matches as i64 - e as i64)
+                    .map(|d| format!("{:+}", d))
+                    .unwrap_or_else(|| "-".to_string());
+                let speedup = match (es, c.elapsed_ms > 0.0) {
+                    (Some(_), true) => format!("{:.1}x", c.es_ms.unwrap_or(0.0) / c.elapsed_ms),
+                    _ => "-".to_string(),
+                };
+                let dir = truncate_display(&c.path, pw);
+                println!(
+                    "{}  {}  {:>9}  {:>9}  {:>7}  {:>12.1}  {:>10}  {:>7}",
+                    pad_right(&truncate_display(&c.query, cqw), cqw),
+                    pad_right(&dir, pw),
+                    fmt_num(c.matches),
+                    es.map(fmt_num).unwrap_or_else(|| "-".to_string()),
+                    diff,
+                    c.elapsed_ms,
+                    c.es_ms
+                        .map(|m| format!("{:.0}", m))
+                        .unwrap_or_else(|| "-".to_string()),
+                    speedup
+                );
+            }
+        }
     }
     ExitCode::SUCCESS
 }
